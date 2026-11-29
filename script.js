@@ -1,11 +1,13 @@
 const express = require('express');
 const cookieParser = require('cookie-parser');
 const jwt = require('jsonwebtoken');
+const jose = require('jose');
 const crypto = require('crypto');
 const { Pool } = require('pg');
 
 const app = express();
 app.use(express.json());
+app.use(express.urlencoded({ extended: false }));
 app.use(cookieParser());
 
 const pool = new Pool({
@@ -18,10 +20,7 @@ const SECRET = process.env.SESSION_SECRET;
 const MAX_BOOKS = parseInt(process.env.MAX_BOOKS || '5', 10);
 const MOCK = process.env.FAYDA_MOCK === 'true';
 const isProd = process.env.NODE_ENV === 'production' || !!process.env.VERCEL;
-
-const OTP_TTL_MIN = 5;
-const MAX_ATTEMPTS = 5;
-const RESEND_SECONDS = 60;
+const MOCK_OTP = '123456';
 
 // ---------- ሰንጠረዦችን በራስ ፍጠር ----------
 let schemaPromise = null;
@@ -32,7 +31,7 @@ function ready() {
         CREATE TABLE IF NOT EXISTS users (
           id SERIAL PRIMARY KEY,
           fayda_hash TEXT NOT NULL UNIQUE,
-          fayda_last4 TEXT NOT NULL,
+          fayda_last4 TEXT NOT NULL DEFAULT '',
           full_name TEXT NOT NULL DEFAULT '',
           status TEXT NOT NULL DEFAULT 'verified',
           created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -49,15 +48,6 @@ function ready() {
           book_id INT NOT NULL REFERENCES books(id) ON DELETE CASCADE,
           PRIMARY KEY (user_id, book_id)
         );
-        CREATE TABLE IF NOT EXISTS otp_requests (
-          txn_id TEXT PRIMARY KEY,
-          fan_hash TEXT NOT NULL,
-          otp_hash TEXT,
-          attempts INT NOT NULL DEFAULT 0,
-          expires_at TIMESTAMPTZ NOT NULL,
-          created_at TIMESTAMPTZ NOT NULL DEFAULT now()
-        );
-        CREATE INDEX IF NOT EXISTS otp_fan_idx ON otp_requests (fan_hash, created_at);
       `)
       .catch((e) => {
         schemaPromise = null;
@@ -82,13 +72,13 @@ const hmac = (v) => crypto.createHmac('sha256', SECRET).update(String(v)).digest
 const normFan = (v) => String(v || '').replace(/[\s-]/g, '');
 const validFan = (v) => /^\d{12}$|^\d{16}$/.test(v);
 
-function setSession(res, name, payload, hours) {
-  const token = jwt.sign(payload, SECRET, { expiresIn: `${hours}h` });
+function setCookie(res, name, payload, minutes) {
+  const token = jwt.sign(payload, SECRET, { expiresIn: `${minutes}m` });
   res.cookie(name, token, {
     httpOnly: true,
     secure: isProd,
     sameSite: 'lax',
-    maxAge: hours * 3600 * 1000,
+    maxAge: minutes * 60 * 1000,
     path: '/',
   });
 }
@@ -126,142 +116,215 @@ const wrap = (fn) => (req, res) =>
     res.status(500).json({ error: 'Server error' });
   });
 
-function getPrivateKey() {
+// =====================================================================
+//  FAYDA (eSignet OIDC)
+// =====================================================================
+function redirectUri(req) {
+  const base =
+    (process.env.BASE_URL || '').replace(/\/$/, '') ||
+    `${req.headers['x-forwarded-proto'] || 'https'}://${req.headers.host}`;
+  return `${base}/api/fayda/callback`;
+}
+
+async function getClientKey() {
   if (process.env.FAYDA_PRIVATE_KEY_JWK) {
     const jwk = JSON.parse(Buffer.from(process.env.FAYDA_PRIVATE_KEY_JWK, 'base64').toString('utf8'));
-    return crypto.createPrivateKey({ key: jwk, format: 'jwk' });
+    return { key: await jose.importJWK(jwk, 'RS256'), kid: jwk.kid };
   }
-  return (process.env.FAYDA_PRIVATE_KEY || '').replace(/\\n/g, '\n');
+  if (process.env.FAYDA_PRIVATE_KEY) {
+    const pem = process.env.FAYDA_PRIVATE_KEY.replace(/\\n/g, '\n');
+    return { key: await jose.importPKCS8(pem, 'RS256'), kid: process.env.FAYDA_KEY_ID };
+  }
+  throw new Error('FAYDA private key is not configured');
 }
 
-// =====================================================================
-//  FAYDA ADAPTER  -  ከፋይዳ ዶክመንትህ ጋር እዚህ ያስተካክሉ
-//  (FAYDA_MOCK=true ሲሆን ይህ ክፍል አይጠራም)
-// =====================================================================
-async function faydaCall(url, payload) {
-  const headers = { 'Content-Type': 'application/json' };
-  const id = process.env.FAYDA_CLIENT_ID;
-  if (id && (process.env.FAYDA_PRIVATE_KEY || process.env.FAYDA_PRIVATE_KEY_JWK)) {
-    // JWT በPrivate Key የሚፈርመው Backend ላይ ብቻ ነው
-    headers.Authorization =
-      'Bearer ' +
-      jwt.sign({}, getPrivateKey(), {
-        algorithm: 'RS256',
-        issuer: id,
-        subject: id,
-        audience: url,
-        expiresIn: '5m',
-        jwtid: crypto.randomUUID(),
-      });
-  }
-  const r = await fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
-  const data = await r.json().catch(() => ({}));
-  return { ok: r.ok, data };
+// private_key_jwt: በPrivate Key የሚፈርመው Backend ላይ ብቻ ነው
+async function makeClientAssertion(clientId, tokenUrl) {
+  const { key, kid } = await getClientKey();
+  return new jose.SignJWT({})
+    .setProtectedHeader({ alg: 'RS256', ...(kid ? { kid } : {}) })
+    .setIssuer(clientId)
+    .setSubject(clientId)
+    .setAudience(tokenUrl)
+    .setJti(crypto.randomUUID())
+    .setIssuedAt()
+    .setExpirationTime('5m')
+    .sign(key);
 }
 
-// OTP መላክ ተሳክቷል?
-const faydaSendOk = (r) =>
-  r.ok && !(r.data && Array.isArray(r.data.errors) && r.data.errors.length);
+let jwksSet = null;
+function getJwks() {
+  if (!process.env.FAYDA_JWKS_URL) return null;
+  if (!jwksSet) jwksSet = jose.createRemoteJWKSet(new URL(process.env.FAYDA_JWKS_URL));
+  return jwksSet;
+}
 
-// OTP ማረጋገጫ ተሳክቷል?
-const faydaVerifyOk = (r) =>
-  faydaSendOk(r) &&
-  [r.data?.response?.authStatus, r.data?.authStatus, r.data?.verified].some((v) => v === true);
+// userinfo: JWE (የተመሰጠረ) ወይም JWS (የተፈረመ) ወይም ተራ JSON ሊሆን ይችላል
+async function parseUserinfo(text) {
+  let body = String(text).trim();
+  if (body.split('.').length === 5) {
+    const { key } = await getClientKey();
+    const { plaintext } = await jose.compactDecrypt(body, key);
+    body = new TextDecoder().decode(plaintext);
+  }
+  if (body.split('.').length === 3) {
+    const jwks = getJwks();
+    if (jwks) {
+      const { payload } = await jose.jwtVerify(body, jwks, { algorithms: ['RS256'] });
+      return payload;
+    }
+    console.warn('FAYDA_JWKS_URL አልተቀመጠም - የuserinfo ፊርማ አልተረጋገጠም');
+    return jose.decodeJwt(body);
+  }
+  return JSON.parse(body);
+}
 
-// ከፋይዳ መልስ ስም ካለ ውሰድ
-const pickName = (d) =>
-  String((d && (d.response?.name || d.name || d.full_name)) || '').trim().slice(0, 100);
-// =====================================================================
+function pickName(v) {
+  if (!v) return '';
+  if (typeof v === 'string') return v.trim();
+  if (Array.isArray(v)) {
+    const a = v.find((x) => x && x.language === 'en') || v[0];
+    return String((a && (a.value || a)) || '').trim();
+  }
+  if (typeof v === 'object') return String(v.value || '').trim();
+  return '';
+}
 
-// ---------- AUTH: OTP ----------
-app.post('/api/auth/send-otp', wrap(async (req, res) => {
+app.get('/api/fayda/login', (req, res) => {
+  const st = crypto.randomBytes(16).toString('hex');
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const cv = crypto.randomBytes(32).toString('base64url');
+  setCookie(res, 'fx', { st, nonce, cv }, 10);
+
+  if (MOCK) return res.redirect(`/api/fayda/mock?state=${st}`);
+
+  if (!process.env.FAYDA_CLIENT_ID || !process.env.FAYDA_AUTHORIZE_URL) {
+    return res.status(500).send('Fayda is not configured');
+  }
+  const p = new URLSearchParams({
+    response_type: 'code',
+    client_id: process.env.FAYDA_CLIENT_ID,
+    redirect_uri: redirectUri(req),
+    scope: process.env.FAYDA_SCOPE || 'openid profile',
+    state: st,
+    nonce,
+    code_challenge: crypto.createHash('sha256').update(cv).digest('base64url'),
+    code_challenge_method: 'S256',
+    ui_locales: 'am',
+  });
+  if (process.env.FAYDA_ACR) p.set('acr_values', process.env.FAYDA_ACR);
+  if (process.env.FAYDA_CLAIMS) p.set('claims', process.env.FAYDA_CLAIMS);
+  res.redirect(`${process.env.FAYDA_AUTHORIZE_URL}?${p}`);
+});
+
+// ---------- የሙከራ (mock) የፋይዳ ገጽ ----------
+const mockPage = (state, msg) => `<!doctype html><html lang="am"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Mock Fayda</title>
+<style>body{font-family:system-ui,"Noto Sans Ethiopic",sans-serif;background:#eef1f6;display:flex;justify-content:center;padding:30px}
+.c{background:#fff;padding:24px;border-radius:12px;max-width:420px;width:100%;box-shadow:0 1px 6px rgba(0,0,0,.1)}
+input,button{width:100%;padding:10px;margin:6px 0;font:inherit;border-radius:8px;border:1px solid #c9d1dc}
+button{background:#0a7d3b;color:#fff;border:0;cursor:pointer}.e{background:#fde8e8;color:#9b1c1c;padding:8px;border-radius:8px}
+.w{background:#fff4d6;padding:8px;border-radius:8px;font-size:13px}</style></head><body><div class="c">
+<h2>🪪 Fayda (ሙከራ)</h2><div class="w">ይህ የሙከራ ገጽ ነው፣ እውነተኛ ፋይዳ አይደለም። OTP: <b>${MOCK_OTP}</b></div>
+${msg ? `<p class="e">${msg}</p>` : ''}
+<form method="POST" action="/api/fayda/mock-submit">
+<input type="hidden" name="state" value="${state}">
+<input name="fan" inputmode="numeric" placeholder="የፋይዳ ቁጥር (12 ወይም 16 አሃዝ)" required>
+<input name="otp" inputmode="numeric" placeholder="OTP" required>
+<button>ቀጥል</button></form></div></body></html>`;
+
+app.get('/api/fayda/mock', (req, res) => {
+  if (!MOCK) return res.status(404).send('Not found');
+  const fx = readSession(req, 'fx');
+  if (!fx || !safeEqual(fx.st, String(req.query.state || ''))) return res.redirect('/?err=' + encodeURIComponent('ጊዜው አልፏል'));
+  res.send(mockPage(fx.st, ''));
+});
+
+app.post('/api/fayda/mock-submit', (req, res) => {
+  if (!MOCK) return res.status(404).send('Not found');
+  const fx = readSession(req, 'fx');
+  const { state, otp } = req.body || {};
   const fan = normFan((req.body || {}).fan);
-  if (!validFan(fan)) {
-    return res.status(400).json({ error: 'የፋይዳ ቁጥር 12 ወይም 16 አሃዝ መሆን አለበት' });
+  if (!fx || !safeEqual(fx.st, String(state || ''))) return res.redirect('/?err=' + encodeURIComponent('ጊዜው አልፏል'));
+  if (!validFan(fan)) return res.send(mockPage(fx.st, 'የፋይዳ ቁጥር 12 ወይም 16 አሃዝ መሆን አለበት'));
+  if (String(otp || '').trim() !== MOCK_OTP) return res.send(mockPage(fx.st, 'OTP ትክክል አይደለም'));
+  res.redirect(`/api/fayda/callback?code=mock.${fan}&state=${fx.st}`);
+});
+
+// ---------- callback ----------
+app.get('/api/fayda/callback', wrap(async (req, res) => {
+  const { code, state, error } = req.query;
+  const fail = (m) => res.redirect('/?err=' + encodeURIComponent(m));
+  const fx = readSession(req, 'fx');
+  res.clearCookie('fx', { path: '/' });
+
+  if (error) return fail('ማረጋገጫው አልተሳካም');
+  if (!fx || !state || !code || !safeEqual(fx.st, String(state))) {
+    return fail('ጊዜው አልፏል፣ እንደገና ይሞክሩ');
   }
-  const fh = hmac(fan);
 
-  const recent = await pool.query(
-    `SELECT 1 FROM otp_requests WHERE fan_hash=$1 AND created_at > now() - interval '${RESEND_SECONDS} seconds'`,
-    [fh]
-  );
-  if (recent.rows.length) {
-    return res.status(429).json({ error: `እባክዎ ${RESEND_SECONDS} ሰከንድ ይጠብቁ` });
-  }
-  await pool.query(`DELETE FROM otp_requests WHERE expires_at < now() - interval '1 day'`);
-
-  const txn = crypto.randomUUID();
-  let devOtp = null;
-  let otpHash = null;
-
+  let info;
   if (MOCK) {
-    devOtp = String(crypto.randomInt(100000, 1000000));
-    otpHash = hmac(`${txn}:${devOtp}`);
-    console.log('[MOCK OTP]', devOtp);
+    const c = String(code);
+    const fan = c.startsWith('mock.') ? c.slice(5) : '';
+    if (!validFan(fan)) return fail('የተሳሳተ ጥያቄ');
+    info = { individual_id: fan, name: 'ሙከራ ተማሪ' };
   } else {
-    const r = await faydaCall(process.env.FAYDA_OTP_URL, {
-      individualId: fan,
-      individualIdType: fan.length === 16 ? 'FAN' : 'FIN',
-      otpChannel: ['PHONE'],
-      transactionID: txn,
-    });
-    if (!faydaSendOk(r)) {
-      console.error('Fayda send error', r.data);
-      return res.status(502).json({ error: 'OTP መላክ አልተቻለም። የፋይዳ ቁጥሩን ያረጋግጡ።' });
+    try {
+      const clientId = process.env.FAYDA_CLIENT_ID;
+      const tokenUrl = process.env.FAYDA_TOKEN_URL;
+      const assertion = await makeClientAssertion(clientId, tokenUrl);
+
+      const tokenRes = await fetch(tokenUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          code: String(code),
+          redirect_uri: redirectUri(req),
+          client_id: clientId,
+          client_assertion_type: 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',
+          client_assertion: assertion,
+          code_verifier: fx.cv,
+        }),
+      });
+      const tokens = await tokenRes.json().catch(() => ({}));
+      if (!tokens.access_token) {
+        console.error('Token error', tokenRes.status, tokens.error, tokens.error_description);
+        return fail('ከፋይዳ ጋር መገናኘት አልተቻለም');
+      }
+
+      const jwks = getJwks();
+      if (tokens.id_token && jwks) {
+        const { payload } = await jose.jwtVerify(tokens.id_token, jwks, {
+          audience: clientId,
+          ...(process.env.FAYDA_ISSUER ? { issuer: process.env.FAYDA_ISSUER } : {}),
+        });
+        if (payload.nonce && payload.nonce !== fx.nonce) return fail('ማረጋገጫው አልተሳካም');
+      }
+
+      const uiRes = await fetch(process.env.FAYDA_USERINFO_URL, {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      });
+      const text = await uiRes.text();
+      if (!uiRes.ok) {
+        console.error('Userinfo error', uiRes.status);
+        return fail('የፋይዳ መረጃ ማግኘት አልተቻለም');
+      }
+      info = await parseUserinfo(text);
+    } catch (e) {
+      console.error('Fayda flow error', e && e.message);
+      return fail('ከፋይዳ ጋር መገናኘት አልተቻለም');
     }
   }
 
-  await pool.query(
-    `INSERT INTO otp_requests (txn_id, fan_hash, otp_hash, expires_at)
-     VALUES ($1,$2,$3, now() + interval '${OTP_TTL_MIN} minutes')`,
-    [txn, fh, otpHash]
-  );
-  res.json({ txnId: txn, ...(MOCK ? { devOtp } : {}) });
-}));
+  const idClaim = process.env.FAYDA_ID_CLAIM || 'individual_id';
+  const ident = String((info && (info[idClaim] || info.sub)) || '').replace(/[\s-]/g, '');
+  if (!ident) return fail('የፋይዳ መለያ አልተገኘም');
+  const last4 = /^\d+$/.test(ident) ? ident.slice(-4) : '';
+  const name = pickName(info.name) || pickName(info.given_name);
 
-app.post('/api/auth/verify-otp', wrap(async (req, res) => {
-  const txnId = String((req.body || {}).txnId || '');
-  const fan = normFan((req.body || {}).fan);
-  const otp = String((req.body || {}).otp || '').trim();
-  if (!txnId || !validFan(fan) || !/^\d{4,8}$/.test(otp)) {
-    return res.status(400).json({ error: 'OTP በትክክል ያስገቡ' });
-  }
-
-  const { rows } = await pool.query('SELECT * FROM otp_requests WHERE txn_id=$1', [txnId]);
-  if (!rows.length) return res.status(400).json({ error: 'ጊዜው አልፏል፣ OTP እንደገና ይጠይቁ' });
-  const r = rows[0];
-
-  if (!safeEqual(r.fan_hash, hmac(fan))) return res.status(400).json({ error: 'የተሳሳተ ጥያቄ' });
-  if (new Date(r.expires_at) < new Date()) {
-    await pool.query('DELETE FROM otp_requests WHERE txn_id=$1', [txnId]);
-    return res.status(400).json({ error: 'ጊዜው አልፏል፣ OTP እንደገና ይጠይቁ' });
-  }
-  if (r.attempts >= MAX_ATTEMPTS) {
-    return res.status(429).json({ error: 'ብዙ ጊዜ ሞክረዋል። OTP እንደገና ይጠይቁ።' });
-  }
-
-  let ok = false;
-  let info = {};
-  if (MOCK) {
-    ok = safeEqual(r.otp_hash || '', hmac(`${txnId}:${otp}`));
-  } else {
-    const resp = await faydaCall(process.env.FAYDA_VERIFY_URL, {
-      individualId: fan,
-      transactionID: txnId,
-      otp,
-    });
-    ok = faydaVerifyOk(resp);
-    info = resp.data;
-  }
-
-  if (!ok) {
-    await pool.query('UPDATE otp_requests SET attempts = attempts + 1 WHERE txn_id=$1', [txnId]);
-    return res.status(401).json({ error: 'OTP ትክክል አይደለም' });
-  }
-
-  await pool.query('DELETE FROM otp_requests WHERE txn_id=$1', [txnId]);
-
-  // የፋይዳ ቁጥር በግልጽ አይቀመጥም - hash እና የመጨረሻ 4 አሃዝ ብቻ
+  // የፋይዳ ቁጥር በግልጽ አይቀመጥም - hash እና (ካለ) የመጨረሻ 4 አሃዝ ብቻ
   const up = await pool.query(
     `INSERT INTO users (fayda_hash, fayda_last4, full_name, last_login)
      VALUES ($1,$2,$3, now())
@@ -269,10 +332,10 @@ app.post('/api/auth/verify-otp', wrap(async (req, res) => {
        SET last_login = now(),
            full_name = COALESCE(NULLIF(users.full_name, ''), EXCLUDED.full_name)
      RETURNING id`,
-    [hmac(fan), fan.slice(-4), pickName(info)]
+    [hmac(ident), last4, name]
   );
-  setSession(res, 'usr', { uid: up.rows[0].id }, 4);
-  res.json({ ok: true });
+  setCookie(res, 'usr', { uid: up.rows[0].id }, 240);
+  res.redirect('/');
 }));
 
 app.post('/api/auth/logout', (req, res) => {
@@ -344,7 +407,7 @@ app.post('/api/admin/login', (req, res) => {
   if (!password || !safeEqual(password, process.env.ADMIN_PASSWORD || '')) {
     return res.status(401).json({ error: 'Wrong password' });
   }
-  setSession(res, 'adm', { role: 'admin' }, 8);
+  setCookie(res, 'adm', { role: 'admin' }, 480);
   res.json({ ok: true });
 });
 
