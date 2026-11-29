@@ -7,7 +7,7 @@
     "start": "node script.js"
   },
   "engines": {
-    "node": "20.x"
+    "node": "26.x"
   },
   "dependencies": {
     "cookie-parser": "^1.4.6",
