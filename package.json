@@ -12,6 +12,7 @@
   "dependencies": {
     "cookie-parser": "^1.4.6",
     "express": "^4.19.2",
+    "jose": "^5.9.6",
     "jsonwebtoken": "^9.0.2",
     "pg": "^8.12.0"
   }
