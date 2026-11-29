@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="am">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>መጽሐፍ መምረጫ</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,"Noto Sans Ethiopic",sans-serif;background:#f3f5f9;color:#1b2430}
+main{max-width:900px;margin:0 auto;padding:20px}
+.card{background:#fff;border-radius:12px;padding:20px;margin-bottom:16px;box-shadow:0 1px 4px rgba(0,0,0,.08)}
+h1,h2{margin:0 0 12px}
+input,button{font:inherit;padding:10px 12px;border-radius:8px;border:1px solid #c9d1dc}
+input{width:100%;margin-bottom:10px}
+button{background:#1f6feb;color:#fff;border:0;cursor:pointer}
+button.danger{background:#d93025}
+button.ghost{background:#e8edf5;color:#1b2430}
+button:disabled{opacity:.5;cursor:not-allowed}
+.row{display:flex;gap:10px;flex-wrap:wrap}
+.row>*{flex:1;min-width:140px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px;border-bottom:1px solid #e5e9f0;vertical-align:top}
+.scroll{overflow-x:auto}
+.msg{padding:10px;border-radius:8px;margin:10px 0}
+.err{background:#fde8e8;color:#9b1c1c}
+.ok{background:#e6f6ea;color:#1e6b34}
+.book{display:flex;gap:10px;align-items:center;padding:10px;border:1px solid #e0e6ef;border-radius:8px;margin-bottom:8px;cursor:pointer}
+.book input{width:auto;margin:0}
+.badge{padding:2px 8px;border-radius:99px;font-size:12px;background:#e8edf5}
+.badge.done{background:#d8f3df}.badge.verified{background:#fff1c9}
+.hidden{display:none}
+</style>
+</head>
+<body>
+<main>
+
+  <!-- 1. የተማሪ መግቢያ -->
+  <section id="viewStart" class="card hidden">
+    <h1>📚 መጽሐፍ መምረጫ</h1>
+    <p>የፋይዳ ቁጥርዎን ያስገቡ። OTP በፋይዳ በኩል ወደ ስልክዎ ይላካል።</p>
+    <div id="startMsg"></div>
+    <input id="fayda" inputmode="numeric" placeholder="የፋይዳ ቁጥር (FIN 12 / FAN 16 አሃዝ)">
+    <button id="startBtn">ቀጥል</button>
+  </section>
+
+  <!-- 2. መጽሐፍት መምረጫ -->
+  <section id="viewBooks" class="card hidden">
+    <h1 id="hello">...</h1>
+    <div id="booksMsg"></div>
+    <div id="pick" class="hidden">
+      <p id="limit"></p>
+      <div id="list"></div>
+      <button id="doneBtn">Done ✔</button>
+    </div>
+    <div id="final" class="hidden">
+      <p class="msg ok">ምርጫዎ ተመዝግቧል። አመሰግናለሁ!</p>
+      <ul id="chosen"></ul>
+    </div>
+  </section>
+
+  <!-- 3. Admin (አድራሻ: /#admin) -->
+  <section id="viewAdmin" class="hidden">
+    <div id="login" class="card hidden">
+      <h2>Admin Login</h2>
+      <div id="loginMsg"></div>
+      <input id="pw" type="password" placeholder="Password">
+      <button id="loginBtn">ግባ</button>
+    </div>
+
+    <div id="panel" class="hidden">
+      <div class="card">
+        <div class="row" style="align-items:center">
+          <h2 style="flex:3">Admin Panel</h2>
+          <button class="ghost" id="logout">ውጣ</button>
+        </div>
+        <div id="adminMsg"></div>
+      </div>
+
+      <div class="card">
+        <h2>ተማሪ ጨምር</h2>
+        <div class="row">
+          <input id="sname" placeholder="ሙሉ ስም">
+          <input id="sfayda" inputmode="numeric" placeholder="የፋይዳ ቁጥር (12 ወይም 16 አሃዝ)">
+        </div>
+        <button id="addStudent">Add student</button>
+      </div>
+
+      <div class="card">
+        <h2>መጽሐፍት</h2>
+        <div class="row">
+          <input id="btitle" placeholder="ርዕስ">
+          <input id="bauthor" placeholder="ደራሲ (አማራጭ)">
+        </div>
+        <button id="addBook">Add book</button>
+        <div class="scroll"><table id="booksTbl"></table></div>
+      </div>
+
+      <div class="card">
+        <h2>ተማሪዎች</h2>
+        <div class="scroll"><table id="studentsTbl"></table></div>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const show = (id) => $(id).classList.remove('hidden');
+const hide = (id) => $(id).classList.add('hidden');
+
+function setMsg(id, text, ok) {
+  const el = $(id);
+  el.className = text ? 'msg ' + (ok ? 'ok' : 'err') : '';
+  el.textContent = text || '';
+}
+
+async function api(url, opt = {}) {
+  const r = await fetch(url, { headers: { 'Content-Type': 'application/json' }, ...opt });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const e = new Error(d.error || 'ስህተት');
+    e.status = r.status;
+    throw e;
+  }
+  return d;
+}
+
+/* ---------- ራውተር ---------- */
+const params = new URLSearchParams(location.search);
+
+if (location.hash === '#admin') {
+  show('viewAdmin');
+  initAdmin();
+} else if (params.get('view') === 'books') {
+  show('viewBooks');
+  initBooks();
+} else {
+  show('viewStart');
+  if (params.get('err')) setMsg('startMsg', params.get('err'), false);
+}
+
+/* ---------- ተማሪ: መግቢያ ---------- */
+$('startBtn').onclick = async () => {
+  const btn = $('startBtn');
+  btn.disabled = true;
+  setMsg('startMsg', '');
+  try {
+    const d = await api('/api/student/start', {
+      method: 'POST',
+      body: JSON.stringify({ fayda_number: $('fayda').value })
+    });
+    location.href = d.url;
+  } catch (e) {
+    setMsg('startMsg', e.message, false);
+    btn.disabled = false;
+  }
+};
+
+/* ---------- ተማሪ: መጽሐፍት ---------- */
+let maxBooks = 5;
+
+function renderFinal(items) {
+  hide('pick');
+  show('final');
+  $('chosen').innerHTML = '';
+  items.forEach((b) => {
+    const li = document.createElement('li');
+    li.textContent = b.title + (b.author ? ' — ' + b.author : '');
+    $('chosen').appendChild(li);
+  });
+}
+
+async function initBooks() {
+  try {
+    const me = await api('/api/student/me');
+    maxBooks = me.max;
+    $('hello').textContent = 'ሰላም ' + me.full_name;
+
+    if (me.status === 'done') { renderFinal(me.selected); return; }
+
+    const books = await api('/api/books');
+    $('limit').textContent = `እስከ ${maxBooks} መጽሐፍት ይምረጡ`;
+    show('pick');
+    $('list').innerHTML = '';
+    books.forEach((b) => {
+      const label = document.createElement('label');
+      label.className = 'book';
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.value = b.id;
+      cb.onchange = () => {
+        const n = document.querySelectorAll('#list input:checked').length;
+        if (n > maxBooks) { cb.checked = false; setMsg('booksMsg', `ከ${maxBooks} በላይ መምረጥ አይቻልም`, false); }
+        else setMsg('booksMsg', '');
+      };
+      const span = document.createElement('span');
+      span.textContent = b.title + (b.author ? ' — ' + b.author : '');
+      label.append(cb, span);
+      $('list').appendChild(label);
+    });
+  } catch (e) {
+    location.href = '/';
+  }
+}
+
+$('doneBtn').onclick = async () => {
+  const ids = [...document.querySelectorAll('#list input:checked')].map((i) => Number(i.value));
+  if (!ids.length) return setMsg('booksMsg', 'ቢያንስ አንድ መጽሐፍ ይምረጡ', false);
+  if (!confirm('ከጨረሱ በኋላ መቀየር አይቻልም። እርግጠኛ ነዎት?')) return;
+  $('doneBtn').disabled = true;
+  try {
+    await api('/api/student/submit', { method: 'POST', body: JSON.stringify({ bookIds: ids }) });
+    setMsg('booksMsg', '');
+    initBooks();
+  } catch (e) {
+    setMsg('booksMsg', e.message, false);
+    $('doneBtn').disabled = false;
+  }
+};
+
+/* ---------- Admin ---------- */
+function showLogin() { show('login'); hide('panel'); }
+function showPanel() { hide('login'); show('panel'); loadAll(); }
+
+function cell(tr, text) {
+  const td = document.createElement('td');
+  td.textContent = text;
+  tr.appendChild(td);
+  return td;
+}
+function header(tbl, cols) {
+  tbl.innerHTML = '';
+  const tr = document.createElement('tr');
+  cols.forEach((c) => { const th = document.createElement('th'); th.textContent = c; tr.appendChild(th); });
+  tbl.appendChild(tr);
+}
+function delBtn(fn) {
+  const b = document.createElement('button');
+  b.className = 'danger';
+  b.textContent = 'ሰርዝ';
+  b.onclick = fn;
+  return b;
+}
+
+async function adminCall(url, opt) {
+  try {
+    return await api(url, opt);
+  } catch (e) {
+    if (e.status === 401) { showLogin(); throw e; }
+    setMsg('adminMsg', e.message, false);
+    throw e;
+  }
+}
+
+async function loadAll() {
+  try {
+    const students = await adminCall('/api/admin/students');
+    header($('studentsTbl'), ['ስም', 'ፋይዳ ቁጥር', 'ሁኔታ', 'የመረጣቸው መጽሐፍት', '']);
+    students.forEach((s) => {
+      const tr = document.createElement('tr');
+      cell(tr, s.full_name);
+      cell(tr, s.fayda_number);
+      const st = cell(tr, '');
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + s.status;
+      badge.textContent = s.status;
+      st.appendChild(badge);
+      cell(tr, s.books || '—');
+      const td = document.createElement('td');
+      td.appendChild(delBtn(async () => {
+        if (!confirm('ተማሪው ይሰረዝ?')) return;
+        await adminCall('/api/admin/students/' + s.id, { method: 'DELETE' });
+        loadAll();
+      }));
+      tr.appendChild(td);
+      $('studentsTbl').appendChild(tr);
+    });
+
+    const books = await adminCall('/api/admin/books');
+    header($('booksTbl'), ['ርዕስ', 'ደራሲ', '']);
+    books.forEach((b) => {
+      const tr = document.createElement('tr');
+      cell(tr, b.title);
+      cell(tr, b.author || '—');
+      const td = document.createElement('td');
+      td.appendChild(delBtn(async () => {
+        if (!confirm('መጽሐፉ ይሰረዝ?')) return;
+        await adminCall('/api/admin/books/' + b.id, { method: 'DELETE' });
+        loadAll();
+      }));
+      tr.appendChild(td);
+      $('booksTbl').appendChild(tr);
+    });
+  } catch (e) { /* መልዕክቱ ታይቷል */ }
+}
+
+function initAdmin() {
+  fetch('/api/admin/students').then((r) => (r.ok ? showPanel() : showLogin()));
+}
+
+$('loginBtn').onclick = async () => {
+  try {
+    await api('/api/admin/login', { method: 'POST', body: JSON.stringify({ password: $('pw').value }) });
+    $('pw').value = '';
+    setMsg('loginMsg', '');
+    showPanel();
+  } catch (e) {
+    setMsg('loginMsg', 'የተሳሳተ password', false);
+  }
+};
+
+$('logout').onclick = async () => {
+  await fetch('/api/admin/logout', { method: 'POST' });
+  showLogin();
+};
+
+$('addStudent').onclick = async () => {
+  try {
+    await adminCall('/api/admin/students', {
+      method: 'POST',
+      body: JSON.stringify({ full_name: $('sname').value, fayda_number: $('sfayda').value })
+    });
+    $('sname').value = '';
+    $('sfayda').value = '';
+    setMsg('adminMsg', 'ተማሪ ተጨምሯል', true);
+    loadAll();
+  } catch (e) { /* መልዕክቱ ታይቷል */ }
+};
+
+$('addBook').onclick = async () => {
+  try {
+    await adminCall('/api/admin/books', {
+      method: 'POST',
+      body: JSON.stringify({ title: $('btitle').value, author: $('bauthor').value })
+    });
+    $('btitle').value = '';
+    $('bauthor').value = '';
+    setMsg('adminMsg', 'መጽሐፍ ተጨምሯል', true);
+    loadAll();
+  } catch (e) { /* መልዕክቱ ታይቷል */ }
+};
+</script>
+</body>
+</html>
